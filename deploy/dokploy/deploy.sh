@@ -44,6 +44,16 @@ fail() {
   exit 1
 }
 
+# Waits until a container on the host logs a line that matches the pattern.
+# grep reads a process substitution, so it returns at the line: through a pipe,
+# the remote shell would wait for the next write of docker logs, until the
+# time limit (probe 2026-11-27: 0.18 s against 15 s). The logs end when the
+# container stops, so then grep fails at once.
+wait_for_log() {
+  local container=$1 pattern=$2 seconds=$3
+  ssh "$ssh_host" "bash -c 'grep -m1 -q -E \"$pattern\" < <(timeout $seconds docker logs --follow \"$container\" 2>&1)'"
+}
+
 for command in curl git jq node npx ssh tar; do
   command -v "$command" >/dev/null || fail "$command is required"
 done
@@ -191,27 +201,18 @@ ssh "$ssh_host" "docker volume create '$smoke_volume'" >/dev/null
 ssh "$ssh_host" "docker volume create '$smoke_runner_volume'" >/dev/null
 ssh "$ssh_host" "docker network create '$smoke_network'" >/dev/null
 ssh "$ssh_host" "docker run --detach --rm --privileged --name '$smoke_runner' --network '$smoke_network' --network-alias sandbox-runner --env DOCKER_TLS_CERTDIR= --volume '$smoke_volume:/data' --volume '$smoke_runner_volume:/var/lib/docker' '$sandbox_image' --tls=false" >/dev/null
-for _ in {1..30}; do
-  if ssh "$ssh_host" "docker exec '$smoke_runner' docker info" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 1
-done
-ssh "$ssh_host" "docker exec '$smoke_runner' docker info" >/dev/null \
+# dockerd logs this line after "Daemon has completed initialization", when its
+# TCP API, which the app uses, listens.
+wait_for_log "$smoke_runner" 'API listen on .*:2375' 30 \
   || fail "sandbox runner smoke test failed"
 printf 'BETTER_AUTH_SECRET=%s\nOPENROUTER_API_KEY=%s\nCODEX_MODEL=%s\n' \
   "$BETTER_AUTH_SECRET" "$openrouter_api_key" "$codex_model" \
   | ssh "$ssh_host" "docker run --detach --name '$smoke_container' --network '$smoke_network' --env-file /dev/stdin --env DOCKER_HOST=tcp://sandbox-runner:2375 --env WEB_ORIGIN=http://127.0.0.1 --volume '$smoke_volume:/data' --volume baseera-codex:/root/.codex '$image'" >/dev/null
-for _ in {1..30}; do
-  if ssh "$ssh_host" "docker exec '$smoke_container' node --input-type=module --eval 'const [health, html] = await Promise.all([fetch(\"http://127.0.0.1:3001/api/health\"), fetch(\"http://127.0.0.1:3001/\")]); if (!health.ok || !(await html.text()).includes(\"<div id=\\\"root\\\"></div>\")) process.exit(1)'" >/dev/null 2>&1; then
-    break
-  fi
-  if [[ $(ssh "$ssh_host" "docker inspect --format '{{.State.Running}}' '$smoke_container'") != true ]]; then
-    ssh "$ssh_host" docker logs --tail 100 "$smoke_container" >&2
-    fail "remote app exited during smoke test"
-  fi
-  sleep 1
-done
+# The app logs this line when its server listens (apps/api/src/index.ts).
+if ! wait_for_log "$smoke_container" 'API listening on ' 30; then
+  ssh "$ssh_host" docker logs --tail 100 "$smoke_container" >&2
+  fail "remote app exited, or did not listen within 30 s, during smoke test"
+fi
 ssh "$ssh_host" "docker exec '$smoke_container' node --input-type=module --eval 'const [health, html] = await Promise.all([fetch(\"http://127.0.0.1:3001/api/health\"), fetch(\"http://127.0.0.1:3001/\")]); if (!health.ok || !(await html.text()).includes(\"<div id=\\\"root\\\"></div>\")) process.exit(1)'" >/dev/null \
   || fail "remote app smoke test failed"
 ssh "$ssh_host" "docker exec '$smoke_container' node --input-type=module --eval 'const { GroupSandboxes } = await import(\"./apps/api/dist/sandbox.js\"); await using sandboxes = new GroupSandboxes({ dataDirectory: \"/data/smoke\", mountsFor: () => [] }); const conversation = { chatId: \"smoke\", userId: \"deploy\" }; const active = await sandboxes.sandboxFor(conversation)(conversation); const result = await active.sandbox.executeCommand(\"printf ok > /workspace/output/probe.txt\"); const artifact = await sandboxes.openArtifact(conversation, \"probe.txt\"); await sandboxes.remove(conversation); if (result.exitCode !== 0 || artifact?.body.toString() !== \"ok\") process.exit(1)'" >/dev/null \
