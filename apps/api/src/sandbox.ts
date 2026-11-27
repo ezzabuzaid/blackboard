@@ -107,10 +107,11 @@ export class GroupSandboxes implements AsyncDisposable {
     );
   }
 
-  // dispose() of @deepagents/context 7.5.2 stops a --rm container and resolves
-  // before the engine removes it (backlog #4098). Until then Docker Desktop's VM
-  // holds the bind mount points, and rmdir of one on macOS fails with EACCES.
-  // Delete this wait when the package waits for the removal.
+  // dispose() stops only a container that its sandbox created: a sandbox that
+  // attached to the conversation's existing container (after a restart of the
+  // API) leaves it running. So remove() removes the conversation's containers
+  // itself. remove({ force: true }) returns when the engine has removed each
+  // one, so Docker Desktop's VM holds no bind mount point when rm runs (#4098).
   async #containersGone(name: string) {
     await using docker = await Docker.connect({ clock: globalThis });
     const containers = await docker.containers.list({
